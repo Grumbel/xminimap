@@ -34,3 +34,4 @@ install(TARGETS minimap DESTINATION bin)
 # Message to user
 message(STATUS "Found X11 includes: ${X11_INCLUDE_DIR}")
 message(STATUS "Found X11 libraries: ${X11_LIBRARIES}")
+

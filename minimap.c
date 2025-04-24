@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h> // For usleep
+#include <math.h> // For -lm linking if needed later, good practice
 
 // --- Configuration ---
 #define MINIMAP_WIDTH 300
@@ -21,6 +22,7 @@ int screen_width, screen_height;
 double scale_x, scale_y;
 GC gc_draw, gc_clear, gc_highlight; // Graphics contexts
 Atom wm_delete_window;
+Colormap default_colormap; // <-- Added: Store default colormap
 
 // Structure to hold info about windows shown in minimap
 typedef struct {
@@ -89,6 +91,7 @@ void setup_x() {
     root = RootWindow(display, screen);
     screen_width = DisplayWidth(display, screen);
     screen_height = DisplayHeight(display, screen);
+    default_colormap = DefaultColormap(display, screen); // <-- Added: Get colormap
 
     scale_x = (double)MINIMAP_WIDTH / screen_width;
     scale_y = (double)MINIMAP_HEIGHT / screen_height;
@@ -127,6 +130,7 @@ void create_minimap_window() {
 void setup_graphics_contexts() {
     XGCValues values;
     unsigned long valuemask = 0;
+    XColor screen_color, exact_color; // <-- Added: For allocating colors
 
     // GC for drawing window outlines and fill
     values.foreground = BlackPixel(display, screen);
@@ -138,7 +142,14 @@ void setup_graphics_contexts() {
     gc_draw = XCreateGC(display, minimap_win, valuemask, &values);
 
     // GC for highlighting the dragged window (optional)
-    values.foreground = RedPixel(display, screen); // Use a different color
+    // --- Fix for RedPixel ---
+    if (XAllocNamedColor(display, default_colormap, "red", &screen_color, &exact_color)) {
+         values.foreground = screen_color.pixel; // Use the allocated pixel value
+    } else {
+        fprintf(stderr, "Warning: Could not allocate 'red' color, using black instead.\n");
+        values.foreground = BlackPixel(display, screen); // Fallback
+    }
+    // --- End Fix ---
     gc_highlight = XCreateGC(display, minimap_win, GCForeground, &values);
 
 
@@ -177,7 +188,8 @@ void run_event_loop() {
                 case MotionNotify:
                     // Process all motion events in queue for smoother dragging
                     while (XCheckTypedWindowEvent(display, minimap_win, MotionNotify, &event)) {
-                        handle_motion_notify(&event.xmotion);
+                       // Handle events inside the loop if needed for extreme cases,
+                       // but usually handling the last one is sufficient.
                     }
                     // Handle the last one we peeked or the original one
                     handle_motion_notify(&event.xmotion);
@@ -190,43 +202,67 @@ void run_event_loop() {
                 case ClientMessage:
                      handle_client_message(&event.xclient);
                      break;
+                // Add default case for unhandled events on our window?
+                // default:
+                //    printf("Unhandled minimap event: %d\n", event.type);
+                //    break;
+
             }
         } else if (event.xany.window == root) {
             // Events happening to children of the root window
             switch (event.type) {
-                case ConfigureNotify:
+                case ConfigureNotify: { // <-- Added braces
                     // A top-level window was moved or resized
                     update_mapped_window(event.xconfigure.window, &event.xconfigure);
                     redraw_minimap(); // Redraw needed
                     break;
-                case MapNotify:
+                } // <-- Added braces
+                case MapNotify: { // <-- Added braces
                     // A top-level window became visible
                     // We get geometry info via XGetWindowAttributes here
-                    XWindowAttributes attrs;
+                     XWindowAttributes attrs; // <-- Moved declaration inside block
                     if(XGetWindowAttributes(display, event.xmap.window, &attrs) && attrs.map_state == IsViewable) {
-                        add_mapped_window(event.xmap.window, &attrs);
-                        redraw_minimap(); // Redraw needed
+                        // Filter before adding
+                         if (event.xmap.window != minimap_win && !attrs.override_redirect) {
+                            add_mapped_window(event.xmap.window, &attrs);
+                            redraw_minimap(); // Redraw needed
+                         }
                     }
                     break;
-                case UnmapNotify:
+                } // <-- Added braces
+                case UnmapNotify: { // <-- Added braces
                     // A top-level window was unmapped (closed or hidden)
+                    // Check if the window generating the event is the one unmapped
+                    // or if it's a parent reporting its child unmapped
                     remove_mapped_window(event.xunmap.window);
                     redraw_minimap(); // Redraw needed
                     break;
+                } // <-- Added braces
                 case CreateNotify:
                      // Window created, but might not be mapped yet. MapNotify is more reliable
-                     // for tracking visible windows.
+                     // for tracking visible windows. We also don't usually get geometry here reliably.
                      break;
-                 case DestroyNotify:
+                 case DestroyNotify: { // <-- Added braces
                      // Window destroyed. UnmapNotify usually precedes this if managed.
                      remove_mapped_window(event.xdestroywindow.window);
                      redraw_minimap();
                      break;
+                 } // <-- Added braces
                 // Other root events like screen resize could be handled here too
+                // case ConfigureRequest: // Less common for this app
+                // case MapRequest:       // Less common for this app
+                // default:
+                //    printf("Unhandled root event: %d\n", event.type);
+                //    break;
             }
+        } else {
+             // Event received for a window that is neither root nor our minimap.
+             // This can happen, e.g., if a window we track gets events we didn't filter.
+             // printf("Event %d received for unexpected window 0x%lx\n", event.type, event.xany.window);
         }
     }
 }
+
 
 void redraw_minimap() {
     // Clear window
@@ -234,8 +270,12 @@ void redraw_minimap() {
 
     // Query *all* children initially or if something seems out of sync
     // This is less efficient than just reacting to events, but robust
-    Window root_ret, parent_ret, *children = NULL;
+    Window root_ret_q, parent_ret_q, *children = NULL; // Renamed to avoid conflict
     unsigned int nchildren = 0;
+
+    // --- Optimization: Rebuild list only if needed? ---
+    // For simplicity, we rebuild fully on redraw request for now.
+    // A more complex approach would only query if a flag indicates potential inconsistency.
 
     // Free old list first
     if (mapped_windows) {
@@ -245,17 +285,18 @@ void redraw_minimap() {
         mapped_windows_capacity = 0;
     }
 
-    if (XQueryTree(display, root, &root_ret, &parent_ret, &children, &nchildren)) {
+    if (XQueryTree(display, root, &root_ret_q, &parent_ret_q, &children, &nchildren)) {
         for (unsigned int i = 0; i < nchildren; i++) {
             // Skip our own window
             if (children[i] == minimap_win) continue;
 
             XWindowAttributes attrs;
+            // Use XGetWindowAttributes for filtering first
             if (XGetWindowAttributes(display, children[i], &attrs)) {
                 // Only consider mapped (visible) windows that aren't override_redirect
                 // (override_redirect windows are usually temporary things like menus/tooltips)
                 if (attrs.map_state == IsViewable && !attrs.override_redirect) {
-                     add_mapped_window(children[i], &attrs);
+                     add_mapped_window(children[i], &attrs); // Pass attributes for geometry fallback
                 }
             }
         }
@@ -269,19 +310,23 @@ void redraw_minimap() {
 
     // Draw rectangles for all tracked windows
     for (int i = 0; i < mapped_windows_count; i++) {
+        // It's possible calculate_minimap_rect wasn't called if added via redraw
+        // Let's ensure it's called here, though add_mapped_window should do it.
         calculate_minimap_rect(&mapped_windows[i]);
 
         // Use highlight GC if this is the dragged window
-        GC current_gc = (is_dragging && mapped_windows[i].win == dragged_window) ? gc_highlight : gc_draw;
+        GC current_gc_fill = (is_dragging && mapped_windows[i].win == dragged_window) ? gc_highlight : gc_draw;
+        // Always draw border with standard GC
+        GC current_gc_border = gc_draw;
 
         // Draw filled rectangle first
-         XFillRectangle(display, minimap_win, current_gc,
+         XFillRectangle(display, minimap_win, current_gc_fill,
                        mapped_windows[i].rect_minimap.x,
                        mapped_windows[i].rect_minimap.y,
                        mapped_windows[i].rect_minimap.width,
                        mapped_windows[i].rect_minimap.height);
         // Draw border
-        XDrawRectangle(display, minimap_win, gc_draw, // Always use standard border color
+        XDrawRectangle(display, minimap_win, current_gc_border,
                        mapped_windows[i].rect_minimap.x,
                        mapped_windows[i].rect_minimap.y,
                        mapped_windows[i].rect_minimap.width,
@@ -317,10 +362,13 @@ void handle_button_press(XButtonEvent *e) {
                 XRaiseWindow(display, dragged_window);
 
                 // Grab pointer to receive motion events even outside the window
-                XGrabPointer(display, minimap_win, True,
-                             ButtonMotionMask | ButtonReleaseMask,
-                             GrabModeAsync, GrabModeAsync,
-                             None, None, CurrentTime);
+                // Also grab the keyboard if you needed key events during drag
+                XGrabPointer(display, minimap_win, True, // owner_events = True
+                             ButtonMotionMask | ButtonReleaseMask, // event_mask
+                             GrabModeAsync, GrabModeAsync, // pointer_mode, keyboard_mode
+                             None, // confine_to window (None means no confinement)
+                             None, // cursor (None means default cursor)
+                             CurrentTime);
                  redraw_minimap(); // Redraw to highlight
                 break; // Found the window, stop searching
             }
@@ -347,6 +395,9 @@ void handle_motion_notify(XMotionEvent *e) {
         int new_actual_y = (int)((e->y - drag_offset_y) / scale_y);
 
         // Move the *actual* window
+        // Note: This might fight with the window manager slightly.
+        // A more robust way involves sending ClientMessages (_NET_MOVERESIZE_WINDOW)
+        // but XMoveWindow is simpler for this example.
         XMoveWindow(display, dragged_window, new_actual_x, new_actual_y);
 
         // Update our internal representation immediately for smoother visual feedback
@@ -355,20 +406,36 @@ void handle_motion_notify(XMotionEvent *e) {
          if (index != -1) {
              mapped_windows[index].rect_actual.x = new_actual_x;
              mapped_windows[index].rect_actual.y = new_actual_y;
+             // Width/Height don't change here, only position
              calculate_minimap_rect(&mapped_windows[index]);
+
+             // Instead of full redraw, could optimize to just redraw the moved item
+             // and potentially clear its old location, but full redraw is easier.
+             redraw_minimap();
+         } else {
+            // Should not happen if dragging started correctly
+            fprintf(stderr, "Warning: Dragged window 0x%lx not found in list during motion.\n", dragged_window);
+            // As a safety measure, stop dragging
+            is_dragging = False;
+            dragged_window = None;
+            XUngrabPointer(display, CurrentTime);
+            redraw_minimap();
          }
-         // Request a redraw of the minimap
-         redraw_minimap();
 
         XFlush(display); // Make move effective immediately
     }
 }
 
 void handle_client_message(XClientMessageEvent *e) {
-    if ((Atom)e->data.l[0] == wm_delete_window) {
-        printf("WM_DELETE_WINDOW received, exiting.\n");
-        cleanup();
-        exit(0);
+    // Check if the message type is the WM_PROTOCOLS atom
+     Atom wm_protocols = XInternAtom(display, "WM_PROTOCOLS", False);
+     if (e->message_type == wm_protocols) {
+        // Check if the protocol is WM_DELETE_WINDOW
+        if ((Atom)e->data.l[0] == wm_delete_window) {
+            printf("WM_DELETE_WINDOW received, exiting.\n");
+            cleanup();
+            exit(0);
+        }
     }
 }
 
@@ -379,6 +446,11 @@ void add_mapped_window(Window w, XWindowAttributes *attrs) {
     if (w == minimap_win || find_mapped_window_index(w) != -1) {
         return;
     }
+    // Also filter based on attributes passed in (redundant check but safe)
+    if (attrs->override_redirect || attrs->map_state != IsViewable) {
+        return;
+    }
+
 
     // Resize array if needed
     if (mapped_windows_count >= mapped_windows_capacity) {
@@ -395,42 +467,40 @@ void add_mapped_window(Window w, XWindowAttributes *attrs) {
     // Add the window
     MappedWindow *mw = &mapped_windows[mapped_windows_count];
     mw->win = w;
-    mw->rect_actual.x = attrs->x;
-    mw->rect_actual.y = attrs->y;
-    mw->rect_actual.width = attrs->width;
-    mw->rect_actual.height = attrs->height;
 
-    // Get geometry relative to root (attrs might be relative to parent)
+    // Use XGetGeometry + XTranslateCoordinates for accurate root-relative position
+    Window root_ret; // <-- FIX: Declare root_ret
     Window child_ret;
-    int root_x, root_y;
+    int root_x, root_y; // Variables to receive geometry results
     unsigned int width, height, border, depth;
-     if (XGetGeometry(display, w, &root_ret, // Use root_ret to check if geometry is valid
-                 &root_x, &root_y, &width, &height, &border, &depth))
-     {
-         // Need coordinates relative to root, translate if necessary
-         int dest_x, dest_y;
-         if (XTranslateCoordinates(display, w, root, 0, 0, &dest_x, &dest_y, &child_ret)) {
-            mw->rect_actual.x = dest_x;
-            mw->rect_actual.y = dest_y;
-            mw->rect_actual.width = width;
-            mw->rect_actual.height = height;
-         } else {
-              printf("Warning: XTranslateCoordinates failed for win 0x%lx\n", w);
-             // Use attributes as fallback, might be incorrect if window is reparented
-            mw->rect_actual.x = attrs->x;
-            mw->rect_actual.y = attrs->y;
-            mw->rect_actual.width = attrs->width;
-            mw->rect_actual.height = attrs->height;
-         }
 
-     } else {
-        printf("Warning: XGetGeometry failed for win 0x%lx\n", w);
-        // Use attributes as fallback
-        mw->rect_actual.x = attrs->x;
-        mw->rect_actual.y = attrs->y;
-        mw->rect_actual.width = attrs->width;
-        mw->rect_actual.height = attrs->height;
-     }
+    if (XGetGeometry(display, w, &root_ret, // Use root_ret to check if geometry is valid
+                     &root_x, &root_y, &width, &height, &border, &depth))
+    {
+        // Need coordinates relative to root, translate if necessary
+        int dest_x, dest_y;
+        // Translate the origin (0,0) of the window 'w' to coordinates relative to the root window
+        if (XTranslateCoordinates(display, w, root, 0, 0, &dest_x, &dest_y, &child_ret)) {
+           mw->rect_actual.x = dest_x;
+           mw->rect_actual.y = dest_y;
+           mw->rect_actual.width = width;  // Use width/height from XGetGeometry
+           mw->rect_actual.height = height;
+        } else {
+             printf("Warning: XTranslateCoordinates failed for win 0x%lx\n", w);
+            // Fallback to attributes (might be relative to parent, not root)
+           mw->rect_actual.x = attrs->x;
+           mw->rect_actual.y = attrs->y;
+           mw->rect_actual.width = attrs->width;
+           mw->rect_actual.height = attrs->height;
+        }
+    } else {
+       printf("Warning: XGetGeometry failed for win 0x%lx\n", w);
+       // Fallback to attributes as last resort
+       mw->rect_actual.x = attrs->x;
+       mw->rect_actual.y = attrs->y;
+       mw->rect_actual.width = attrs->width;
+       mw->rect_actual.height = attrs->height;
+    }
 
 
     calculate_minimap_rect(mw);
@@ -442,40 +512,60 @@ void add_mapped_window(Window w, XWindowAttributes *attrs) {
 void remove_mapped_window(Window w) {
     int index = find_mapped_window_index(w);
     if (index != -1) {
+         // Stop dragging if the removed window was being dragged
+         if (is_dragging && dragged_window == w) {
+            is_dragging = False;
+            dragged_window = None;
+            // Ungrab pointer ONLY if we were the one who grabbed it
+            // It's possible the window manager grabbed it too, so be careful.
+            // In this simple case, we assume our grab is the relevant one.
+            XUngrabPointer(display, CurrentTime);
+            printf("Stopped dragging removed window 0x%lx\n", w);
+         }
+
         // Shift elements down
         if (index < mapped_windows_count - 1) {
             memmove(&mapped_windows[index], &mapped_windows[index + 1],
                     (mapped_windows_count - index - 1) * sizeof(MappedWindow));
         }
         mapped_windows_count--;
-        // printf("Removed window 0x%lx\n", w);
+        // Optionally shrink capacity if count gets very low compared to capacity
+        // e.g., if (mapped_windows_count * 4 < mapped_windows_capacity && mapped_windows_capacity > 16) { ... realloc smaller ... }
 
-         // Stop dragging if the removed window was being dragged
-         if (is_dragging && dragged_window == w) {
-            is_dragging = False;
-            dragged_window = None;
-            XUngrabPointer(display, CurrentTime);
-         }
+        // printf("Removed window 0x%lx\n", w);
     }
 }
 
 void update_mapped_window(Window w, XConfigureEvent *conf_event) {
-    // This event comes from the ROOT window's perspective
-    // The event's x, y, width, height are the new geometry of the child (w)
+    // This event comes from the ROOT window's perspective if we subscribed to
+    // root's SubstructureNotifyMask. The event's x, y, width, height should be
+    // the new geometry of the child (w) relative to the root.
      int index = find_mapped_window_index(w);
      if (index != -1) {
-        mapped_windows[index].rect_actual.x = conf_event->x;
-        mapped_windows[index].rect_actual.y = conf_event->y;
-        mapped_windows[index].rect_actual.width = conf_event->width;
-        mapped_windows[index].rect_actual.height = conf_event->height;
-        calculate_minimap_rect(&mapped_windows[index]);
-        // printf("Updated window 0x%lx (%d, %d, %u, %u)\n", w, mapped_windows[index].rect_actual.x, mapped_windows[index].rect_actual.y, mapped_windows[index].rect_actual.width, mapped_windows[index].rect_actual.height);
+        // Check if the event window matches the window we found
+        // conf_event->window should be == w
+        if (conf_event->window == mapped_windows[index].win) {
+            mapped_windows[index].rect_actual.x = conf_event->x;
+            mapped_windows[index].rect_actual.y = conf_event->y;
+            mapped_windows[index].rect_actual.width = conf_event->width;
+            mapped_windows[index].rect_actual.height = conf_event->height;
+            calculate_minimap_rect(&mapped_windows[index]);
+            // printf("Updated window 0x%lx via ConfigureNotify (%d, %d, %u, %u)\n", w, mapped_windows[index].rect_actual.x, mapped_windows[index].rect_actual.y, mapped_windows[index].rect_actual.width, mapped_windows[index].rect_actual.height);
+        } else {
+             // This might happen if the event is about a different window than expected? Unlikely for root ConfigureNotify.
+             printf("Warning: ConfigureNotify event window 0x%lx does not match expected window 0x%lx\n", conf_event->window, w);
+        }
      } else {
          // It's possible a ConfigureNotify arrives before MapNotify sometimes?
-         // Or for a window we filtered out earlier. Try adding it.
+         // Or for a window we filtered out earlier (e.g., override_redirect).
+         // Let's try adding it only if it seems valid now.
           XWindowAttributes attrs;
-          if (XGetWindowAttributes(display, w, &attrs) && attrs.map_state == IsViewable && !attrs.override_redirect) {
-              add_mapped_window(w, &attrs);
+          if (XGetWindowAttributes(display, w, &attrs)) {
+             // Check if it's now valid (mapped, not override_redirect, not us)
+             if (w != minimap_win && attrs.map_state == IsViewable && !attrs.override_redirect) {
+                 printf("Adding window 0x%lx discovered via ConfigureNotify\n", w);
+                 add_mapped_window(w, &attrs);
+             }
           }
      }
 }
@@ -495,21 +585,33 @@ void calculate_minimap_rect(MappedWindow *mw) {
     mw->rect_minimap.y = (int)(mw->rect_actual.y * scale_y);
     // Ensure minimum size for visibility, but don't exceed bounds
     mw->rect_minimap.width = (unsigned int)(mw->rect_actual.width * scale_x);
-    if (mw->rect_minimap.width == 0) mw->rect_minimap.width = 1;
+    if (mw->rect_minimap.width < 1) mw->rect_minimap.width = 1; // Min width 1
     mw->rect_minimap.height = (unsigned int)(mw->rect_actual.height * scale_y);
-     if (mw->rect_minimap.height == 0) mw->rect_minimap.height = 1;
+     if (mw->rect_minimap.height < 1) mw->rect_minimap.height = 1; // Min height 1
 }
 
 // --- Cleanup ---
 void cleanup() {
+    printf("Cleaning up...\n");
     if (mapped_windows) {
         free(mapped_windows);
+        mapped_windows = NULL; // Good practice
+        mapped_windows_count = 0;
+        mapped_windows_capacity = 0;
     }
     if (display) {
-        XFreeGC(display, gc_draw);
-        XFreeGC(display, gc_clear);
-        XFreeGC(display, gc_highlight);
-        XDestroyWindow(display, minimap_win);
+        // Check if GCs were created before freeing
+        if (gc_draw) XFreeGC(display, gc_draw);
+        if (gc_clear) XFreeGC(display, gc_clear);
+        if (gc_highlight) XFreeGC(display, gc_highlight);
+
+        // Check if window was created before destroying
+        // Avoids crash if startup failed before XCreateWindow
+        if (minimap_win != None) {
+            XDestroyWindow(display, minimap_win);
+        }
         XCloseDisplay(display);
+        display = NULL; // Good practice
     }
+     printf("Cleanup complete.\n");
 }
