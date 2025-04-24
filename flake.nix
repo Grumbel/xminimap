@@ -13,7 +13,7 @@
       in
       {
         packages.default = pkgs.stdenv.mkDerivation {
-          pname = "x11-app";
+          pname = "x11minimap";
           version = "0.1.0";
 
           src = ./.;  # Use the current directory as the source

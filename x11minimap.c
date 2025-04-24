@@ -127,38 +127,6 @@ void create_minimap_window() {
     XFlush(display); // Ensure window is mapped before proceeding
 }
 
-void setup_graphics_contexts() {
-    XGCValues values;
-    unsigned long valuemask = 0;
-    XColor screen_color, exact_color; // <-- Added: For allocating colors
-
-    // GC for drawing window outlines and fill
-    values.foreground = BlackPixel(display, screen);
-    values.background = WhitePixel(display, screen);
-    values.line_width = 1;
-    values.line_style = LineSolid;
-    values.fill_style = FillSolid; // Use FillSolid for filled rectangles
-    valuemask = GCForeground | GCBackground | GCLineWidth | GCLineStyle | GCFillStyle;
-    gc_draw = XCreateGC(display, minimap_win, valuemask, &values);
-
-    // GC for highlighting the dragged window (optional)
-    // --- Fix for RedPixel ---
-    if (XAllocNamedColor(display, default_colormap, "red", &screen_color, &exact_color)) {
-         values.foreground = screen_color.pixel; // Use the allocated pixel value
-    } else {
-        fprintf(stderr, "Warning: Could not allocate 'red' color, using black instead.\n");
-        values.foreground = BlackPixel(display, screen); // Fallback
-    }
-    // --- End Fix ---
-    gc_highlight = XCreateGC(display, minimap_win, GCForeground, &values);
-
-
-    // GC for clearing the background (though XClearWindow is often simpler)
-    values.foreground = WhitePixel(display, screen);
-    valuemask = GCForeground;
-    gc_clear = XCreateGC(display, minimap_win, valuemask, &values);
-}
-
 void subscribe_to_events() {
     // Listen for events on our minimap window (handled by its attributes)
 
@@ -263,21 +231,56 @@ void run_event_loop() {
     }
 }
 
+// --- Function Implementations ---
+
+// (Include setup_x, create_minimap_window etc. as before)
+// ...
+
+void setup_graphics_contexts() {
+    XGCValues values;
+    unsigned long valuemask = 0;
+    XColor screen_color, exact_color;
+
+    // GC for drawing window outlines and normal fill (black)
+    values.foreground = BlackPixel(display, screen);
+    values.background = WhitePixel(display, screen); // Background for line stippling etc. (not used here)
+    values.line_width = 1;
+    values.line_style = LineSolid;
+    values.fill_style = FillSolid; // Explicitly set for filling
+    valuemask = GCForeground | GCBackground | GCLineWidth | GCLineStyle | GCFillStyle;
+    gc_draw = XCreateGC(display, minimap_win, valuemask, &values);
+
+    // GC for highlighting the dragged window (red fill)
+    if (XAllocNamedColor(display, default_colormap, "red", &screen_color, &exact_color)) {
+         values.foreground = screen_color.pixel;
+    } else {
+        fprintf(stderr, "Warning: Could not allocate 'red' color, using black instead.\n");
+        values.foreground = BlackPixel(display, screen); // Fallback
+    }
+    // --- Ensure fill style is set for highlight GC too ---
+    values.fill_style = FillSolid;
+    // We only need Foreground and FillStyle for this GC
+    valuemask = GCForeground | GCFillStyle;
+    gc_highlight = XCreateGC(display, minimap_win, valuemask, &values);
+
+
+    // GC for clearing the background (usually WhitePixel)
+    // XClearWindow is preferred, but having this GC might be useful for other purposes.
+    values.foreground = WhitePixel(display, screen);
+    valuemask = GCForeground;
+    gc_clear = XCreateGC(display, minimap_win, valuemask, &values);
+}
+
+// ... (other functions like subscribe_to_events, run_event_loop, etc.) ...
 
 void redraw_minimap() {
-    // Clear window
+    // 1. Clear window to background color (should be WhitePixel)
     XClearWindow(display, minimap_win);
 
-    // Query *all* children initially or if something seems out of sync
-    // This is less efficient than just reacting to events, but robust
-    Window root_ret_q, parent_ret_q, *children = NULL; // Renamed to avoid conflict
+    // 2. Rebuild window list (consider optimizing later if performance is an issue)
+    Window root_ret_q, parent_ret_q, *children = NULL;
     unsigned int nchildren = 0;
 
-    // --- Optimization: Rebuild list only if needed? ---
-    // For simplicity, we rebuild fully on redraw request for now.
-    // A more complex approach would only query if a flag indicates potential inconsistency.
-
-    // Free old list first
     if (mapped_windows) {
         free(mapped_windows);
         mapped_windows = NULL;
@@ -287,53 +290,81 @@ void redraw_minimap() {
 
     if (XQueryTree(display, root, &root_ret_q, &parent_ret_q, &children, &nchildren)) {
         for (unsigned int i = 0; i < nchildren; i++) {
-            // Skip our own window
             if (children[i] == minimap_win) continue;
-
             XWindowAttributes attrs;
-            // Use XGetWindowAttributes for filtering first
             if (XGetWindowAttributes(display, children[i], &attrs)) {
-                // Only consider mapped (visible) windows that aren't override_redirect
-                // (override_redirect windows are usually temporary things like menus/tooltips)
                 if (attrs.map_state == IsViewable && !attrs.override_redirect) {
-                     add_mapped_window(children[i], &attrs); // Pass attributes for geometry fallback
+                    add_mapped_window(children[i], &attrs);
                 }
             }
         }
         if (children) {
-            XFree(children); // IMPORTANT: Free the list returned by XQueryTree
+            XFree(children);
         }
     } else {
          fprintf(stderr, "Warning: XQueryTree failed\n");
     }
 
-
-    // Draw rectangles for all tracked windows
+    // 3. Draw rectangles for all tracked windows
     for (int i = 0; i < mapped_windows_count; i++) {
-        // It's possible calculate_minimap_rect wasn't called if added via redraw
-        // Let's ensure it's called here, though add_mapped_window should do it.
         calculate_minimap_rect(&mapped_windows[i]);
 
-        // Use highlight GC if this is the dragged window
-        GC current_gc_fill = (is_dragging && mapped_windows[i].win == dragged_window) ? gc_highlight : gc_draw;
-        // Always draw border with standard GC
-        GC current_gc_border = gc_draw;
+        // Base rectangle dimensions from calculation (guaranteed >= 1x1 if original > 0x0)
+        int base_x = mapped_windows[i].rect_minimap.x;
+        int base_y = mapped_windows[i].rect_minimap.y;
+        unsigned int base_w = mapped_windows[i].rect_minimap.width;
+        unsigned int base_h = mapped_windows[i].rect_minimap.height;
 
-        // Draw filled rectangle first
-         XFillRectangle(display, minimap_win, current_gc_fill,
-                       mapped_windows[i].rect_minimap.x,
-                       mapped_windows[i].rect_minimap.y,
-                       mapped_windows[i].rect_minimap.width,
-                       mapped_windows[i].rect_minimap.height);
-        // Draw border
-        XDrawRectangle(display, minimap_win, current_gc_border,
-                       mapped_windows[i].rect_minimap.x,
-                       mapped_windows[i].rect_minimap.y,
-                       mapped_windows[i].rect_minimap.width,
-                       mapped_windows[i].rect_minimap.height);
-    }
-     XFlush(display); // Make drawing visible
+        // Determine fill GC (highlighted or normal)
+        GC current_gc_fill = (is_dragging && mapped_windows[i].win == dragged_window) ? gc_highlight : gc_draw;
+
+        // --- Inset Fill and Border Drawing ---
+
+        // Define the border area (using base dimensions)
+        int border_x = base_x;
+        int border_y = base_y;
+        unsigned int border_w = base_w;
+        unsigned int border_h = base_h;
+
+        // Calculate coordinates for the fill (inset by 1 pixel if possible)
+        int fill_x = border_x;
+        int fill_y = border_y;
+        unsigned int fill_w = border_w;
+        unsigned int fill_h = border_h;
+        Bool use_inset_fill = (border_w >= 3 && border_h >= 3);
+
+        if (use_inset_fill) {
+             fill_x = border_x + 1;
+             fill_y = border_y + 1;
+             fill_w = border_w - 2;
+             fill_h = border_h - 2;
+        }
+        // If not using inset (window too small), fill coords remain same as border coords.
+
+        // Draw the fill area
+        if (fill_w > 0 && fill_h > 0) {
+             XFillRectangle(display, minimap_win, current_gc_fill,
+                           fill_x, fill_y, fill_w, fill_h);
+        }
+
+        // Draw the border outline using gc_draw (black) around the base area
+        if (border_w > 0 && border_h > 0) {
+             // Adjust width/height for XDrawRectangle quirk (doesn't draw last row/col)
+             // Pass w-1, h-1 to cover the full w*h area outline. Check for >0 first.
+             unsigned int draw_rect_w = (border_w > 0) ? border_w - 1 : 0;
+             unsigned int draw_rect_h = (border_h > 0) ? border_h - 1 : 0;
+
+             XDrawRectangle(display, minimap_win, gc_draw, // Always use black border
+                            border_x, border_y,
+                            draw_rect_w, draw_rect_h);
+        }
+    } // End loop through windows
+
+    // 4. Flush drawing commands
+     XFlush(display);
 }
+
+// (Include rest of the code: main, add_mapped_window, calculate_minimap_rect, etc.)
 
 void handle_expose(XExposeEvent *e) {
     // Redraw the area specified in the expose event
