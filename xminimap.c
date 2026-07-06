@@ -1,6 +1,4 @@
 /**
- * x11-minimap.c
- *
  * An X11 application that displays a minimap view of visible top-level windows.
  * Features:
  * - Displays window representations proportionally based on screen aspect ratio.
@@ -10,13 +8,6 @@
  * - Requests window manager to unmaximize windows before dragging them.
  * - Ignores its own window and override-redirect windows (menus, tooltips).
  * - Provides visible borders for window representations.
- *
- * Compilation:
- *   gcc x11-minimap.c -o x11-minimap -lX11 -lm
- *   (Ensure libX11-devel or libx11-dev package is installed)
- *
- * CMake: Use the provided CMakeLists.txt
- * Nix: Use the provided flake.nix
  */
 
 #include <X11/Xlib.h>
@@ -239,7 +230,7 @@ void create_minimap_window() {
          fprintf(stderr, "Warning: Failed to allocate size hints.\n");
     }
 
-    XStoreName(display, minimap_win, "X11 Minimap");
+    XStoreName(display, minimap_win, "xminimap");
     if (wm_delete_window != None) {
         XSetWMProtocols(display, minimap_win, &wm_delete_window, 1);
     }

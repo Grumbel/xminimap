@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.10)
 
 # Project Name and Language
-project(X11Minimap C)
+project(xminimap C)
 
 # Set C Standard (Optional, but good practice)
 set(CMAKE_C_STANDARD 11)
@@ -18,18 +18,18 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # Define the executable target
-add_executable(x11minimap x11minimap.c)
+add_executable(xminimap xminimap.c)
 
 # Link the executable against the found X11 libraries
 # ${X11_LIBRARIES} usually includes libX11, libXext etc. as needed by the module
-target_link_libraries(x11minimap PRIVATE ${X11_LIBRARIES})
+target_link_libraries(xminimap PRIVATE ${X11_LIBRARIES})
 
 # Ensure the X11 include directories are used (usually handled by find_package)
-# target_include_directories(x11minimap PRIVATE ${X11_INCLUDE_DIR}) # Often not needed if target_link_libraries works
+# target_include_directories(xminimap PRIVATE ${X11_INCLUDE_DIR}) # Often not needed if target_link_libraries works
 
 # Installation (Optional)
 # Defines where 'make install' (or equivalent) will place the executable
-install(TARGETS x11minimap DESTINATION bin)
+install(TARGETS xminimap DESTINATION bin)
 
 # Message to user
 message(STATUS "Found X11 includes: ${X11_INCLUDE_DIR}")

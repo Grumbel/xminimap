@@ -2,7 +2,7 @@
   description = "A Nix flake for building an X11 application with CMake";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -13,7 +13,7 @@
       in
       {
         packages.default = pkgs.stdenv.mkDerivation {
-          pname = "x11minimap";
+          pname = "xminimap";
           version = "0.1.0";
 
           src = ./.;  # Use the current directory as the source
@@ -24,7 +24,7 @@
           ];
 
           buildInputs = with pkgs; [
-            xorg.libX11
+            libX11
           ];
 
           cmakeFlags = [
